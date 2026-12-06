@@ -127,7 +127,7 @@ ttl = {
 	^"$TTL" ~ ws ~ duration
 }
 
-record = { 
+record = {
 	// This is perhaps more verbose than needed, but this ensures
 	// we parse this ambiguous text in a well defined order.
 	// For example, "IN" could be a domain, or a class.

@@ -105,4 +105,3 @@ Over 300 RFCs define, extend, or update the Domain Name System. The core, founda
 * **RFC 6763** (*DNS-Based Service Discovery*): Defines DNS-SD mechanisms for browsing and discovering network services using standard DNS queries.
 * **RFC 7720** (*DNS Root Name Service Protocol and Deployment Requirements*): Establishes service requirements and protocol profiles for root nameserver operators.
 * **RFC 8499** (*DNS Terminology*): Compiles and standardizes formal, consensus definitions for terms, actors, and mechanisms across the DNS ecosystem.
-

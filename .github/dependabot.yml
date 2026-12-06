@@ -1,23 +1,5 @@
 version: 2
 updates:
-  # Update shared dependencies across the main workspace and standalone fuzz crate.
-  - package-ecosystem: "cargo"
-    directories:
-      - "/"
-      - "/fuzz"
-    schedule:
-      interval: "weekly"
-      day: "friday"
-    open-pull-requests-limit: 20
-    groups:
-      cargo-dependencies:
-        group-by: dependency-name
-    cooldown:
-      default-days: 7
-      semver-major-days: 30
-      semver-minor-days: 14
-      semver-patch-days: 3
-
   # Keep GitHub Actions up to date.
   # Note: the github-actions ecosystem only supports "default-days" for
   # cooldown (no semver-major/minor/patch-days).
@@ -26,5 +8,31 @@ updates:
     schedule:
       interval: "weekly"
       day: "friday"
+    open-pull-requests-limit: 10
     cooldown:
       default-days: 7
+    groups:
+      actions-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"
+
+  # Update shared dependencies across the main workspace and standalone fuzz crate.
+  - package-ecosystem: "cargo"
+    directories:
+      - "/"
+      - "/fuzz"
+    schedule:
+      interval: "weekly"
+      day: "friday"
+    open-pull-requests-limit: 10
+    cooldown:
+      default-days: 7
+      semver-major-days: 30
+      semver-minor-days: 14
+      semver-patch-days: 3
+    groups:
+      dependencies-minor-patch:
+        update-types:
+          - "minor"
+          - "patch"

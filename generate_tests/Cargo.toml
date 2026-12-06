@@ -1,4 +1,4 @@
-# generate_tests/Cargo.toml 
+# generate_tests/Cargo.toml
 
 [package]
 name = "generate_tests"

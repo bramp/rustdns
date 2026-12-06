@@ -1,4 +1,4 @@
-# dig/Cargo.toml 
+# dig/Cargo.toml
 
 [package]
 name = "dig"

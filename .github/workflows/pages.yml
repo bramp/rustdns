@@ -4,10 +4,13 @@ on:
   push:
     branches: [main]
     paths:
-      - 'web-dig/**'
-      - 'src/**'
-      - 'Cargo.*'
-      - '.github/workflows/pages.yml'
+      - "web-dig/**"
+      - "src/**"
+      - "Cargo.*"
+      - ".github/workflows/pages.yml"
+  schedule:
+    # Weekly deploy so auto-merged Dependabot updates roll out automatically
+    - cron: "0 14 * * 6"
   workflow_dispatch:
 
 concurrency:
@@ -16,22 +19,21 @@ concurrency:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 jobs:
   build:
     name: Build WebAssembly
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           targets: wasm32-unknown-unknown
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Install wasm-pack
         run: curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
@@ -42,18 +44,22 @@ jobs:
           wasm-pack build --target web --out-dir www/pkg
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v5
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: web-dig/www
 
   deploy:
     name: Deploy to GitHub Pages
-    needs: build
+    needs: [build]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - name: Deploy to GitHub Pages
         id: deployment
-        uses: actions/deploy-pages@v5
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

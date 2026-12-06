@@ -2,24 +2,24 @@ name: Security Audit
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
     paths:
-      - 'Cargo.lock'
-      - '**/Cargo.toml'
-      - 'deny.toml'
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
   pull_request:
-    branches: [ main ]
+    branches: [main]
     paths:
-      - 'Cargo.lock'
-      - '**/Cargo.toml'
-      - 'deny.toml'
+      - "Cargo.lock"
+      - "**/Cargo.toml"
+      - "deny.toml"
   schedule:
-    - cron: '0 0 * * 1' # Every Monday at 00:00 UTC
+    - cron: "0 0 * * 1" # Every Monday at 00:00 UTC
   workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -28,16 +28,17 @@ jobs:
   audit:
     name: Security Audit
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install cargo-audit
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-audit
 
       - name: Install cargo-deny
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2
         with:
           tool: cargo-deny
 
