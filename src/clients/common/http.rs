@@ -19,8 +19,12 @@ pub(crate) fn new_client(connect_timeout: Duration) -> HttpClient {
     // TODO Are there other properties we should set on the connector? For example, `set_nodelay` or `set_keepalive`.
     http.set_connect_timeout(Some(connect_timeout));
 
+    #[allow(deprecated)]
+    // rustls 0.23.48+ deprecates ring::default_provider in favor of post-quantum providers; keep ring for now.
+    let provider = rustls::crypto::ring::default_provider();
     let https = HttpsConnectorBuilder::new()
-        .with_webpki_roots()
+        .with_provider_and_webpki_roots(provider)
+        .expect("valid TLS configuration")
         .https_only()
         .enable_http1()
         .enable_http2()

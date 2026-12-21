@@ -70,7 +70,7 @@ text = ["dep:pest", "dep:pest_derive"]
 zones = ["text", "pest_consume"]
 
 # A private feature for common http dependencies.
-http_deps = ["dep:tokio", "http", "url", "hyper", "hyper-util", "hyper-rustls", "http-body-util", "mime"]
+http_deps = ["dep:tokio", "http", "url", "hyper", "hyper-util", "hyper-rustls", "http-body-util", "mime", "dep:rustls"]
 
 [dependencies]
 
