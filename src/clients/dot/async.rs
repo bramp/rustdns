@@ -327,8 +327,13 @@ pub(crate) fn new_tls_config() -> Arc<ClientConfig> {
     let mut roots = RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
+    #[allow(deprecated)]
+    // rustls 0.23.48+ deprecates ring::default_provider in favor of post-quantum providers; keep ring for now.
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     Arc::new(
-        ClientConfig::builder()
+        ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("valid TLS protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth(),
     )
