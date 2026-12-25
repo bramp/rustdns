@@ -34,7 +34,7 @@ jobs:
 
       - name: Install cargo-readme
         if: ${{ !cancelled() }}
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-readme
 
@@ -57,7 +57,7 @@ jobs:
 
       - name: Install cargo-semver-checks
         if: ${{ !cancelled() }}
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-semver-checks
 
@@ -154,7 +154,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: matrix.rust == 'stable' && github.actor != 'dependabot[bot]'
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: cargo-llvm-cov
 
@@ -190,7 +190,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install wasm-bindgen test runner
-        uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2
+        uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2
         with:
           tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
 
