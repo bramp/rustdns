@@ -27,6 +27,8 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -43,6 +45,27 @@ jobs:
         run: |
           cd web-dig
           wasm-pack build --target web --out-dir www/pkg
+
+      - name: Generate sitemap.xml
+        run: |
+          set -euo pipefail
+          index_lastmod="$(git log -1 --format=%cI -- web-dig/www/index.html)"
+          dnssec_lastmod="$(git log -1 --format=%cI -- web-dig/www/dnssec.html)"
+          test -n "$index_lastmod"
+          test -n "$dnssec_lastmod"
+          cat > web-dig/www/sitemap.xml <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+            <url>
+              <loc>https://dig.bramp.net/</loc>
+              <lastmod>${index_lastmod}</lastmod>
+            </url>
+            <url>
+              <loc>https://dig.bramp.net/dnssec.html</loc>
+              <lastmod>${dnssec_lastmod}</lastmod>
+            </url>
+          </urlset>
+          EOF
 
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
