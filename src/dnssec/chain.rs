@@ -66,6 +66,1081 @@ impl Default for DnssecCache<SystemClock> {
     }
 }
 
+impl<C: Clock> DnssecCache<C> {
+    /// Creates a DNSSEC cache using `clock` for expiry and deadline tracking.
+    ///
+    /// Clones of the cache share its entries and the same clock instance.
+    pub fn with_clock(clock: C) -> Self {
+        Self {
+            clock: Arc::new(clock),
+            dnskeys: Arc::default(),
+            ds_records: Arc::default(),
+        }
+    }
+
+    /// Caches DNSKEY records until the smallest record TTL expires.
+    ///
+    /// Invalid names and poisoned cache locks are logged and not cached.
+    pub fn insert_dnskeys(&self, zone: impl crate::names::IntoName, records: Vec<Record>) {
+        Self::insert(&self.dnskeys, &self.clock, zone, records);
+    }
+
+    /// Gets unexpired DNSKEY query records with their remaining TTLs.
+    ///
+    /// Invalid names and poisoned cache locks are logged and treated as misses.
+    #[must_use]
+    pub fn get_dnskeys(&self, zone: impl crate::names::IntoName) -> Option<Vec<Record>> {
+        Self::get(&self.dnskeys, &self.clock, zone)
+    }
+
+    /// Caches DS records until the smallest record TTL expires.
+    ///
+    /// Invalid names and poisoned cache locks are logged and not cached.
+    pub fn insert_ds(&self, zone: impl crate::names::IntoName, records: Vec<Record>) {
+        Self::insert(&self.ds_records, &self.clock, zone, records);
+    }
+
+    /// Gets unexpired DS query records with their remaining TTLs.
+    ///
+    /// Invalid names and poisoned cache locks are logged and treated as misses.
+    #[must_use]
+    pub fn get_ds(&self, zone: impl crate::names::IntoName) -> Option<Vec<Record>> {
+        Self::get(&self.ds_records, &self.clock, zone)
+    }
+
+    fn insert(
+        cache: &RecordCache<C::Instant>,
+        clock: &C,
+        zone: impl crate::names::IntoName,
+        records: Vec<Record>,
+    ) {
+        let name = match zone.into_name() {
+            Ok(name) => name,
+            Err(error) => {
+                log::warn!("cannot insert DNSSEC cache entry: {error}");
+                return;
+            }
+        };
+        let mut map = match cache.lock() {
+            Ok(map) => map,
+            Err(error) => {
+                log::warn!("cannot insert DNSSEC cache entry: {error}");
+                return;
+            }
+        };
+        let lifetime = records
+            .iter()
+            .map(|record| record.ttl)
+            .min()
+            .unwrap_or_default();
+        let Some(now) = clock.now() else {
+            log::warn!("cannot insert DNSSEC cache entry: monotonic clock unavailable");
+            return;
+        };
+        map.retain(|_, entry| {
+            clock
+                .checked_duration_since(now, entry.inserted)
+                .is_some_and(|elapsed| elapsed < entry.lifetime)
+        });
+        if lifetime.is_zero() {
+            map.remove(&name);
+            return;
+        }
+        if map.len() >= MAX_CACHE_ENTRIES && !map.contains_key(&name) {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, entry)| entry.inserted)
+                .map(|(name, _)| name.clone());
+            if let Some(oldest) = oldest {
+                map.remove(&oldest);
+            }
+        }
+        map.insert(
+            name,
+            CachedRecords {
+                records,
+                inserted: now,
+                lifetime,
+            },
+        );
+    }
+
+    fn cap_ttl(
+        cache: &RecordCache<C::Instant>,
+        clock: &C,
+        zone: &Name,
+        ttl: Duration,
+    ) -> Result<(), crate::Error> {
+        let mut entries = cache.lock().map_err(|error| {
+            DnssecError::ValidationFailed(format!("cannot cap authenticated cache TTL: {error}"))
+        })?;
+        if ttl.is_zero() {
+            entries.remove(zone);
+        } else if let Some(entry) = entries.get_mut(zone) {
+            let now = clock.now().ok_or_else(|| {
+                DnssecError::ValidationFailed("DNSSEC cache clock unavailable".into())
+            })?;
+            let elapsed = clock
+                .checked_duration_since(now, entry.inserted)
+                .ok_or_else(|| {
+                    DnssecError::ValidationFailed("DNSSEC cache clock moved backwards".into())
+                })?;
+            entry.lifetime = entry.lifetime.min(elapsed.saturating_add(ttl));
+            let cap = Duration::from_secs(elapsed.as_secs()).saturating_add(ttl);
+            for record in &mut entry.records {
+                record.ttl = record.ttl.min(cap);
+            }
+        }
+        Ok(())
+    }
+
+    fn get(
+        cache: &RecordCache<C::Instant>,
+        clock: &C,
+        zone: impl crate::names::IntoName,
+    ) -> Option<Vec<Record>> {
+        let name = match zone.into_name() {
+            Ok(name) => name,
+            Err(error) => {
+                log::warn!("cannot read DNSSEC cache entry: {error}");
+                return None;
+            }
+        };
+        let mut map = match cache.lock() {
+            Ok(map) => map,
+            Err(error) => {
+                log::warn!("cannot read DNSSEC cache entry: {error}");
+                return None;
+            }
+        };
+        let entry = map.get(&name)?;
+        let Some(now) = clock.now() else {
+            log::warn!("cannot read DNSSEC cache entry: monotonic clock unavailable");
+            map.remove(&name);
+            return None;
+        };
+        let Some(elapsed) = clock.checked_duration_since(now, entry.inserted) else {
+            map.remove(&name);
+            return None;
+        };
+        if elapsed >= entry.lifetime {
+            map.remove(&name);
+            return None;
+        }
+        let mut records = entry.records.clone();
+        for record in &mut records {
+            record.ttl = record
+                .ttl
+                .saturating_sub(Duration::from_secs(elapsed.as_secs()));
+        }
+        Some(records)
+    }
+}
+
+/// An iterative DNSSEC chain-of-trust validator.
+#[derive(Debug)]
+pub struct ChainValidator<'a, R: AsyncResolver<C::Instant> + ?Sized, C: Clock = SystemClock> {
+    resolver: &'a R,
+    trust_store: &'a TrustStore,
+    cache: &'a DnssecCache<C>,
+    deadline: C::Instant,
+    work: AtomicUsize,
+    ttl_limits: Option<Mutex<Vec<AuthenticatedTtl>>>,
+    rsa_key_sizes: RsaKeySizePolicy,
+}
+
+impl<'a, R: AsyncResolver<C::Instant> + ?Sized, C: Clock> ChainValidator<'a, R, C> {
+    /// Creates a chain validator with a shared deadline and 1,024-unit work budget.
+    pub fn new(
+        resolver: &'a R,
+        trust_store: &'a TrustStore,
+        cache: &'a DnssecCache<C>,
+        deadline: C::Instant,
+    ) -> Self {
+        Self {
+            resolver,
+            trust_store,
+            cache,
+            deadline,
+            work: AtomicUsize::new(0),
+            ttl_limits: None,
+            rsa_key_sizes: RsaKeySizePolicy::default(),
+        }
+    }
+
+    /// Accepts signatures from RSA keys allowed by `policy` instead of the
+    /// default [`RsaKeySizePolicy`].
+    #[must_use]
+    pub fn with_rsa_key_sizes(mut self, policy: RsaKeySizePolicy) -> Self {
+        self.rsa_key_sizes = policy;
+        self
+    }
+
+    /// Validates `response` like [`Self::validate_message_answers_mut`] and
+    /// records the outcome in its [`ResponseMeta`].
+    ///
+    /// Sets [`ResponseMeta::security_source`] to
+    /// [`SecuritySource::LocalValidation`]. On success, sets
+    /// [`ResponseMeta::security_status`] to the validated status. On failure,
+    /// sets it from [`DnssecError::security_status`] (or
+    /// [`SecurityStatus::Bogus`] for non-DNSSEC errors, such as a failed
+    /// DNSKEY fetch) and stores the reason in [`ResponseMeta::dnssec_error`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::validate_message_answers_mut`].
+    ///
+    /// [`ResponseMeta`]: crate::clients::ResponseMeta
+    /// [`ResponseMeta::security_source`]: crate::clients::ResponseMeta::security_source
+    /// [`ResponseMeta::security_status`]: crate::clients::ResponseMeta::security_status
+    /// [`ResponseMeta::dnssec_error`]: crate::clients::ResponseMeta::dnssec_error
+    /// [`SecuritySource::LocalValidation`]: crate::types::SecuritySource::LocalValidation
+    pub async fn validate_response_mut(
+        &mut self,
+        response: &mut crate::clients::Response,
+        now: SystemTime,
+    ) -> Result<(), crate::Error> {
+        let result = self
+            .validate_message_answers_mut(&mut response.message, now)
+            .await;
+        let meta = &mut response.meta;
+        meta.security_source = crate::types::SecuritySource::LocalValidation;
+        match result {
+            Ok(status) => {
+                meta.security_status = status;
+                meta.dnssec_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                let dnssec_error = match &error {
+                    crate::Error::Dnssec(dnssec_error) => dnssec_error.clone(),
+                    other => DnssecError::ValidationFailed(other.to_string()),
+                };
+                meta.security_status = dnssec_error.security_status();
+                meta.dnssec_error = Some(dnssec_error);
+                Err(error)
+            }
+        }
+    }
+
+    /// Validates a response and caps authenticated RRset and accepted RRSIG TTLs.
+    ///
+    /// Uses the minimum received RRset TTL, received RRSIG TTL, Original TTL,
+    /// and remaining signature lifetime per RFC 4035 section 5.3.3. Clock skew
+    /// never extends cache lifetime. Unsigned or unvalidated records are unchanged.
+    /// Failed validation leaves the message unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same validation errors as [`Self::validate_message_answers`],
+    /// or an error if TTL bookkeeping fails.
+    pub async fn validate_message_answers_mut(
+        &mut self,
+        message: &mut Message,
+        now: SystemTime,
+    ) -> Result<SecurityStatus, crate::Error> {
+        self.ttl_limits = Some(Mutex::new(Vec::new()));
+        let result = self.validate_message_answers(message, now).await;
+        let limits = self
+            .ttl_limits
+            .take()
+            .ok_or_else(|| {
+                DnssecError::ValidationFailed("missing authenticated TTL bookkeeping".into())
+            })?
+            .into_inner()
+            .map_err(|error| {
+                DnssecError::ValidationFailed(format!(
+                    "cannot read authenticated TTL limits: {error}"
+                ))
+            })?;
+        let status = result?;
+        let mut ttls = Vec::new();
+        for record in message.answers.iter().chain(&message.authoritys) {
+            self.spend_work()?;
+            let mut ttl = record.ttl;
+            for limit in &limits {
+                self.spend_work()?;
+                if record.name == limit.owner
+                    && record.class == limit.class
+                    && (record.r#type() == limit.signature.type_covered
+                        || matches!(&record.resource, Resource::RRSIG(signature) if *signature == limit.signature))
+                {
+                    ttl = ttl.min(limit.ttl);
+                }
+            }
+            ttls.push(ttl);
+        }
+        self.spend_work()?;
+        for (record, ttl) in message
+            .answers
+            .iter_mut()
+            .chain(&mut message.authoritys)
+            .zip(ttls)
+        {
+            record.ttl = ttl;
+        }
+        Ok(status)
+    }
+
+    fn remember_ttl(
+        &self,
+        rrset: &[Record],
+        signature_record: &Record,
+        now: SystemTime,
+    ) -> Result<Duration, crate::Error> {
+        let Resource::RRSIG(signature) = &signature_record.resource else {
+            return Err(DnssecError::ValidationFailed(format!(
+                "expected an RRSIG record at '{}' for TTL bookkeeping",
+                signature_record.name
+            ))
+            .into());
+        };
+        let ttl = authenticated_ttl(rrset, signature, signature_record.ttl, now)?;
+        if let Some(limits) = &self.ttl_limits {
+            limits
+                .lock()
+                .map_err(|error| {
+                    DnssecError::ValidationFailed(format!(
+                        "cannot record authenticated TTL limit: {error}"
+                    ))
+                })?
+                .push(AuthenticatedTtl {
+                    owner: signature_record.name.clone(),
+                    class: signature_record.class,
+                    signature: signature.clone(),
+                    ttl,
+                });
+        }
+        Ok(ttl)
+    }
+
+    /// Validates answers and authenticated denial against the trust store.
+    ///
+    /// Does not modify the message. Use [`Self::validate_message_answers_mut`]
+    /// to also normalize authenticated response TTLs. Authenticated dependency
+    /// cache lifetimes are bounded by either entry point.
+    ///
+    /// Accepts one IN question in a complete NoError or NXDOMAIN response.
+    /// Follows CNAMEs and validates wildcard expansion proofs. Unsigned data is
+    /// insecure only after an authenticated unsigned-delegation proof.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsupported response shapes, missing or invalid
+    /// signatures/proofs, malformed aliases, unavailable trust paths, dependency
+    /// exchange failures, or exhausted deadlines/work limits. NSEC3 validation
+    /// accepts at most 128 proof records and 150 iterations.
+    pub async fn validate_message_answers(
+        &self,
+        message: &Message,
+        now: SystemTime,
+    ) -> Result<SecurityStatus, crate::Error> {
+        self.spend_work()?;
+        if message.tc
+            || message.qr != crate::QR::Response
+            || message.questions.len() != 1
+            || !matches!(
+                message.rcode,
+                crate::Rcode::NoError | crate::Rcode::NXDomain
+            )
+            || message.questions[0].class != Class::Internet
+        {
+            return Err(DnssecError::ValidationFailed(
+                "invalid response for local DNSSEC validation".into(),
+            )
+            .into());
+        }
+
+        // Partition answer records into RRsets and their covering RRSIGs keyed by (owner, type).
+        // Using Entry API allows a single pass partition without redundant lookups.
+        let mut rrsets: HashMap<(Name, Type), Vec<Record>> = HashMap::new();
+        let mut rrsigs: HashMap<(Name, Type), Vec<Record>> = HashMap::new();
+
+        for record in &message.answers {
+            self.spend_work()?;
+            if record.class != message.questions[0].class {
+                return Err(DnssecError::ValidationFailed(
+                    "answer class does not match query".into(),
+                )
+                .into());
+            }
+            let canonical_name = record.name.clone(); // TODO Change to a canonical key
+            match &record.resource {
+                Resource::RRSIG(rrsig) => {
+                    rrsigs
+                        .entry((canonical_name, rrsig.type_covered))
+                        .or_default()
+                        .push(record.clone());
+                }
+                _ => {
+                    rrsets
+                        .entry((canonical_name, record.r#type()))
+                        .or_default()
+                        .push(record.clone());
+                }
+            }
+        }
+
+        if rrsets.is_empty() {
+            let question = &message.questions[0];
+            return self
+                .validate_negative_or_insecure(message, &question.name, question.r#type, now)
+                .await;
+        }
+
+        let mut insecure = false;
+        for ((name, rtype), set) in &rrsets {
+            let Some(candidate_sigs) = rrsigs.get(&(name.clone(), *rtype)) else {
+                self.prove_insecure(name, now).await?;
+                insecure = true;
+                continue;
+            };
+
+            // Multi-Signature Support (RFC 4035 §5.3.1):
+            // An RRset may be signed by multiple keys (e.g. during an algorithm
+            // rollover, key rollover, or multi-signer setups). RFC 4035 §5.3.1
+            // specifies: "A validator MUST try each signature until it finds one
+            // that validates or exhausts all of them."
+            let mut last_err = None;
+            let mut verified = false;
+
+            for signature_record in candidate_sigs {
+                let Resource::RRSIG(rrsig) = &signature_record.resource else {
+                    continue;
+                };
+                // Validate the RRset and recursively verify its chain of trust up to an anchor.
+                // This may trigger additional queries to fetch DNSKEY and DS records for the zone and its parent.
+                match self.validate_rrset_chain(name, set, rrsig, now).await {
+                    Ok(_) => {
+                        if rrsig.labels < super::canonical::rrsig_labels_for_name(name) {
+                            let (proofs, _) = self
+                                .authenticated_proofs(
+                                    &message.authoritys,
+                                    &rrsig.signer_name,
+                                    now,
+                                    true,
+                                )
+                                .await?;
+                            if !super::denial::verify_wildcard_expansion(
+                                &proofs,
+                                name,
+                                rrsig.labels,
+                                &rrsig.signer_name,
+                            ) {
+                                last_err = Some(
+                                    DnssecError::ValidationFailed(
+                                        "missing authenticated wildcard expansion proof".into(),
+                                    )
+                                    .into(),
+                                );
+                                continue;
+                            }
+                        }
+                        self.remember_ttl(set, signature_record, now)?;
+                        verified = true;
+                        break;
+                    }
+                    Err(err) => {
+                        last_err = Some(err);
+                    }
+                }
+            }
+
+            if !verified {
+                if let Some(err) = last_err {
+                    if let crate::Error::Dnssec(ref dnssec_err) = err {
+                        if matches!(dnssec_err, DnssecError::InsecureResponse) {
+                            insecure = true;
+                            continue;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+
+        let question = &message.questions[0];
+        let mut target = question.name.clone();
+        let mut seen = Vec::new();
+        loop {
+            self.spend_work()?;
+            if seen.contains(&target) {
+                return Err(
+                    DnssecError::ValidationFailed("CNAME loop in DNSSEC answer".into()).into(),
+                );
+            }
+            seen.push(target.clone());
+            if rrsets.contains_key(&(target.clone(), question.r#type))
+                || question.r#type == Type::ANY && rrsets.keys().any(|(owner, _)| *owner == target)
+            {
+                if message.rcode != crate::Rcode::NoError {
+                    return Err(DnssecError::ValidationFailed(
+                        "NXDOMAIN contains queried answer".into(),
+                    )
+                    .into());
+                }
+                break;
+            }
+            let aliases: Vec<_> = message
+                .answers
+                .iter()
+                .filter_map(|record| match &record.resource {
+                    Resource::CNAME(name) if record.name == target => Some(name),
+                    _ => None,
+                })
+                .collect();
+            if let Some(alias) = aliases.first() {
+                if aliases.iter().any(|candidate| *candidate != *alias) {
+                    return Err(
+                        DnssecError::ValidationFailed("conflicting CNAME targets".into()).into(),
+                    );
+                }
+                target = (*alias).clone();
+                continue;
+            }
+            let status = self
+                .validate_negative_or_insecure(message, &target, question.r#type, now)
+                .await?;
+            insecure |= status == SecurityStatus::Insecure;
+            break;
+        }
+        self.spend_work()?;
+        Ok(if insecure {
+            SecurityStatus::Insecure
+        } else {
+            SecurityStatus::Secure
+        })
+    }
+
+    /// Validates an RRset and recursively verifies its chain of trust up to an anchor.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid owner names, an exhausted deadline, missing or
+    /// invalid signatures, mismatched delegation digests, or unavailable trust anchors.
+    pub async fn validate_rrset_chain(
+        &self,
+        owner_name: impl crate::names::IntoName,
+        rrset: &[Record],
+        rrsig: &RRSIG,
+        now: SystemTime,
+    ) -> Result<ValidationReport, crate::Error> {
+        let owner = owner_name.into_name()?;
+        let zone = &rrsig.signer_name;
+        self.spend_work()?;
+        if !owner.is_subdomain_of(zone)
+            || !self.signer_is_eligible(&owner, zone, rrsig.type_covered)
+        {
+            return Err(DnssecError::ValidationFailed(
+                "RRSIG signer is not an ancestor of the RRset owner".into(),
+            )
+            .into());
+        }
+
+        // Fetch or get zone DNSKEYs
+        let (dnskeys, dnskey_rrsigs) = self.get_zone_dnskeys(zone).await?;
+
+        let mut last_error = crate::Error::Dnssec(DnssecError::MissingSignature {
+            name: zone.clone(),
+            rtype: Type::DNSKEY,
+        });
+        let mut authenticated = false;
+        for signature_record in &dnskey_rrsigs {
+            let Resource::RRSIG(signature) = &signature_record.resource else {
+                continue;
+            };
+            if signature.type_covered != Type::DNSKEY
+                || signature.signer_name != *zone
+                || signature.labels != zone.count_labels()
+            {
+                continue;
+            }
+            for record in &dnskeys {
+                self.spend_work()?;
+                let Resource::DNSKEY(key) = &record.resource else {
+                    continue;
+                };
+                if key.algorithm != signature.algorithm || key.key_tag() != signature.key_tag {
+                    continue;
+                }
+                if let Err(error) = validate_rrset_with_policy(
+                    zone,
+                    &dnskeys,
+                    signature,
+                    key,
+                    now,
+                    &self.rsa_key_sizes,
+                ) {
+                    last_error = error.into();
+                    continue;
+                }
+                match self
+                    .verify_key_against_parent_or_anchor(zone, key, now)
+                    .await
+                {
+                    Ok(()) => {
+                        let ttl =
+                            authenticated_ttl(&dnskeys, signature, signature_record.ttl, now)?;
+                        DnssecCache::cap_ttl(
+                            &self.cache.dnskeys,
+                            self.cache.clock.as_ref(),
+                            zone,
+                            ttl,
+                        )?;
+                        authenticated = true;
+                        break;
+                    }
+                    Err(error) => last_error = error,
+                }
+            }
+            if authenticated {
+                break;
+            }
+        }
+        if !authenticated {
+            return Err(last_error);
+        }
+        let mut last_error = crate::Error::Dnssec(DnssecError::ValidationFailed(format!(
+            "no DNSKEY for '{zone}' matches the '{owner}' {} RRSIG (algorithm {}, key tag {})",
+            rrsig.type_covered, rrsig.algorithm, rrsig.key_tag
+        )));
+        for record in &dnskeys {
+            self.spend_work()?;
+            let Resource::DNSKEY(key) = &record.resource else {
+                continue;
+            };
+            if key.algorithm != rrsig.algorithm || key.key_tag() != rrsig.key_tag {
+                continue;
+            }
+            match validate_rrset_with_policy(&owner, rrset, rrsig, key, now, &self.rsa_key_sizes) {
+                Ok(report) => {
+                    self.spend_work()?;
+                    return Ok(report);
+                }
+                Err(error) => last_error = error.into(),
+            }
+        }
+        Err(last_error)
+    }
+
+    /// Verifies that a zone's KSK matches a trust anchor or the parent zone's DS record.
+    fn verify_key_against_parent_or_anchor<'b>(
+        &'b self,
+        zone: &'b Name,
+        ksk: &'b DNSKEY,
+        now: SystemTime,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), crate::Error>> + Send + 'b>> {
+        Box::pin(async move {
+            let anchors = self.trust_store.find_anchors(zone);
+            if !anchors.is_empty() {
+                // Check if KSK matches any trust anchor
+                for anchor in anchors {
+                    self.spend_work()?;
+                    let calculated = DS::from_dnskey(zone, ksk, anchor.digest_type)?;
+                    if anchor.matches_ds(&calculated) {
+                        return Ok(());
+                    }
+                }
+                return Err(crate::Error::Dnssec(DnssecError::ValidationFailed(
+                    format!(
+                        "KSK with key tag {} does not match any trust anchor for zone '{zone}'",
+                        ksk.key_tag()
+                    ),
+                )));
+            }
+
+            // Zone is not an anchor; walk to parent zone
+            if zone.is_root() {
+                return Err(crate::Error::Dnssec(DnssecError::NoTrustAnchor(
+                    zone.to_string(),
+                )));
+            }
+
+            let (ds_records, ds_rrsigs) = self.get_zone_ds(zone).await?;
+            if ds_records.is_empty() {
+                self.prove_insecure(zone, now).await?;
+                return Err(DnssecError::InsecureResponse.into());
+            }
+            let matching_ds = ds_records.iter().find(|r| {
+                if let Resource::DS(ds) = &r.resource {
+                    if ds.key_tag == ksk.key_tag() && ds.algorithm == ksk.algorithm {
+                        if let Ok(calc) = DS::from_dnskey(zone, ksk, ds.digest_type) {
+                            return calc.digest == ds.digest;
+                        }
+                    }
+                }
+                false
+            });
+
+            let Some(_) = matching_ds else {
+                return Err(crate::Error::Dnssec(DnssecError::ValidationFailed(
+                    format!(
+                        "no parent DS record matches KSK with key tag {} for zone '{zone}'",
+                        ksk.key_tag()
+                    ),
+                )));
+            };
+
+            // Validate DS RRset using parent zone
+            let mut last_error = crate::Error::Dnssec(DnssecError::MissingSignature {
+                name: zone.clone(),
+                rtype: Type::DS,
+            });
+            for signature_record in &ds_rrsigs {
+                let Resource::RRSIG(signature) = &signature_record.resource else {
+                    continue;
+                };
+                if signature.type_covered != Type::DS
+                    || signature.signer_name == *zone
+                    || !zone.is_subdomain_of(&signature.signer_name)
+                {
+                    continue;
+                }
+                match self
+                    .validate_rrset_chain(zone, &ds_records, signature, now)
+                    .await
+                {
+                    Ok(_) => {
+                        let ttl =
+                            authenticated_ttl(&ds_records, signature, signature_record.ttl, now)?;
+                        DnssecCache::cap_ttl(
+                            &self.cache.ds_records,
+                            self.cache.clock.as_ref(),
+                            zone,
+                            ttl,
+                        )?;
+                        return Ok(());
+                    }
+                    Err(error) => last_error = error,
+                }
+            }
+            Err(last_error)
+        })
+    }
+
+    /// Queries or fetches cached DNSKEY records for `zone`.
+    async fn get_zone_dnskeys(
+        &self,
+        zone: &Name,
+    ) -> Result<(Vec<Record>, Vec<Record>), crate::Error> {
+        self.get_zone_records(zone, Type::DNSKEY).await
+    }
+
+    /// Queries or fetches cached DS records for `zone`.
+    async fn get_zone_ds(&self, zone: &Name) -> Result<(Vec<Record>, Vec<Record>), crate::Error> {
+        self.get_zone_records(zone, Type::DS).await
+    }
+
+    async fn get_zone_records(
+        &self,
+        zone: &Name,
+        rtype: Type,
+    ) -> Result<(Vec<Record>, Vec<Record>), crate::Error> {
+        self.spend_work()?;
+        let cached = if rtype == Type::DNSKEY {
+            self.cache.get_dnskeys(zone)
+        } else {
+            self.cache.get_ds(zone)
+        };
+        let records = if let Some(records) = cached {
+            records
+        } else {
+            let mut query = Message {
+                cd: true,
+                ..Message::default()
+            };
+            query.try_add_question(zone, rtype, Class::Internet)?;
+            query.extension = Some(crate::Extension {
+                dnssec_ok: true,
+                ..Default::default()
+            });
+            let response = self
+                .resolver
+                .exchange_with_deadline(&query, self.deadline)
+                .await?;
+            if response.tc
+                || response.qr != crate::QR::Response
+                || response.questions != query.questions
+                || !matches!(
+                    response.rcode,
+                    crate::Rcode::NoError | crate::Rcode::NXDomain
+                )
+            {
+                return Err(DnssecError::ValidationFailed(format!(
+                    "invalid {rtype} dependency response for '{zone}'"
+                ))
+                .into());
+            }
+            let mut records = Vec::new();
+            for record in &response.answers {
+                self.spend_work()?;
+                if record.name == *zone
+                    && record.class == Class::Internet
+                    && (record.r#type() == rtype
+                        || matches!(&record.resource, Resource::RRSIG(sig) if sig.type_covered == rtype))
+                {
+                    records.push(record.clone());
+                }
+            }
+            if rtype == Type::DNSKEY {
+                self.cache.insert_dnskeys(zone, records.clone());
+            } else {
+                self.cache.insert_ds(zone, records.clone());
+            }
+            records
+        };
+        let mut rrset = Vec::new();
+        let mut signatures = Vec::new();
+        for record in records {
+            self.spend_work()?;
+            if record.name != *zone || record.class != Class::Internet {
+                continue;
+            }
+            match &record.resource {
+                Resource::RRSIG(sig) if sig.type_covered == rtype => signatures.push(record),
+                _ if record.r#type() == rtype => rrset.push(record),
+                _ => {}
+            }
+        }
+        Ok((rrset, signatures))
+    }
+
+    fn spend_work(&self) -> Result<(), crate::Error> {
+        let now = self.cache.clock.now().ok_or_else(|| {
+            DnssecError::ValidationFailed("DNSSEC validation clock unavailable".into())
+        })?;
+        if self.cache.clock.checked_duration_since(now, self.deadline).is_some()
+            || self.work.fetch_add(1, Ordering::Relaxed) >= MAX_VALIDATION_WORK
+        {
+            return Err(DnssecError::ValidationFailed(
+                "DNSSEC validation deadline or work limit exceeded".into(),
+            )
+            .into());
+        }
+        Ok(())
+    }
+
+    fn closest_anchor(&self, name: &Name) -> Option<Name> {
+        let mut candidate = Some(name.clone());
+        while let Some(zone) = candidate {
+            if !self.trust_store.find_anchors(&zone).is_empty() {
+                return Some(zone);
+            }
+            candidate = zone.parent();
+        }
+        None
+    }
+
+    fn signer_is_eligible(&self, owner: &Name, signer: &Name, rtype: Type) -> bool {
+        let scope = if rtype == Type::DS {
+            owner.parent().unwrap_or_else(Name::root)
+        } else {
+            owner.clone()
+        };
+        self.closest_anchor(&scope)
+            .is_none_or(|anchor| signer.is_subdomain_of(&anchor))
+    }
+
+    async fn prove_insecure(&self, name: &Name, now: SystemTime) -> Result<(), crate::Error> {
+        let anchor = self.closest_anchor(name);
+        let mut candidate = Some(name.clone());
+        let mut signed_zone = None;
+        let mut rejected_proof = None;
+        while let Some(zone) = candidate {
+            self.spend_work()?;
+            if !self.trust_store.find_anchors(&zone).is_empty() || zone.is_root() {
+                signed_zone = Some(zone);
+                break;
+            }
+            let mut query = Message {
+                cd: true,
+                ..Message::default()
+            };
+            query.try_add_question(&zone, Type::DS, Class::Internet)?;
+            query.extension = Some(crate::Extension {
+                dnssec_ok: true,
+                ..Default::default()
+            });
+            let response = self
+                .resolver
+                .exchange_with_deadline(&query, self.deadline)
+                .await?;
+            if response.qr != crate::QR::Response
+                || response.tc
+                || response.questions != query.questions
+                || !matches!(
+                    response.rcode,
+                    crate::Rcode::NoError | crate::Rcode::NXDomain
+                )
+            {
+                return Err(DnssecError::ValidationFailed(
+                    "invalid unsigned-delegation response".into(),
+                )
+                .into());
+            }
+            if response
+                .answers
+                .iter()
+                .any(|record| record.name == zone && record.r#type() == Type::DS)
+            {
+                return Err(DnssecError::MissingInsecureProof {
+                    name: name.clone(),
+                    signed_zone: Some(zone),
+                    rejected_proof: rejected_proof.map(Box::new),
+                }
+                .into());
+            }
+            let mut signers = Vec::new();
+            for record in &response.authoritys {
+                self.spend_work()?;
+                if let Resource::RRSIG(signature) = &record.resource {
+                    if signature.signer_name != zone
+                        && zone.is_subdomain_of(&signature.signer_name)
+                        && anchor
+                            .as_ref()
+                            .is_none_or(|anchor| signature.signer_name.is_subdomain_of(anchor))
+                        && !signers.contains(&signature.signer_name)
+                    {
+                        signers.push(signature.signer_name.clone());
+                    }
+                }
+            }
+            for signer in signers {
+                let (proofs, rejected) = self
+                    .authenticated_proofs(&response.authoritys, &signer, now, false)
+                    .await?;
+                if super::denial::verify_unsigned_delegation(&proofs, &zone, &signer) {
+                    self.spend_work()?;
+                    return Ok(());
+                }
+                rejected_proof = rejected.or(rejected_proof);
+            }
+            candidate = zone.parent();
+        }
+        Err(DnssecError::MissingInsecureProof {
+            name: name.clone(),
+            signed_zone,
+            rejected_proof: rejected_proof.map(Box::new),
+        }
+        .into())
+    }
+
+    /// Returns whether `message` holds an authenticated NSEC or NSEC3 denial
+    /// for `name` and `rtype`.
+    async fn validate_negative(
+        &self,
+        message: &Message,
+        name: &Name,
+        rtype: Type,
+        now: SystemTime,
+    ) -> Result<bool, crate::Error> {
+        let mut zones = Vec::new();
+        for record in &message.authoritys {
+            self.spend_work()?;
+            if let Resource::RRSIG(signature) = &record.resource {
+                if matches!(signature.type_covered, Type::NSEC | Type::NSEC3)
+                    && name.is_subdomain_of(&signature.signer_name)
+                    && self.signer_is_eligible(name, &signature.signer_name, rtype)
+                    && !zones.contains(&signature.signer_name)
+                {
+                    zones.push(signature.signer_name.clone());
+                }
+            }
+        }
+        for zone in zones {
+            let (proofs, _) = self
+                .authenticated_proofs(&message.authoritys, &zone, now, true)
+                .await?;
+            if super::denial::verify_nsec_response(
+                &proofs,
+                name,
+                rtype,
+                &zone,
+                message.rcode == crate::Rcode::NXDomain,
+            ) || super::denial::verify_nsec3_response(
+                &proofs,
+                name,
+                rtype,
+                &zone,
+                message.rcode == crate::Rcode::NXDomain,
+                false,
+            ) {
+                self.spend_work()?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    async fn validate_negative_or_insecure(
+        &self,
+        message: &Message,
+        name: &Name,
+        rtype: Type,
+        now: SystemTime,
+    ) -> Result<SecurityStatus, crate::Error> {
+        if self.validate_negative(message, name, rtype, now).await? {
+            return Ok(SecurityStatus::Secure);
+        }
+        self.prove_insecure(name, now).await?;
+        Ok(SecurityStatus::Insecure)
+    }
+
+    /// Returns the NSEC and NSEC3 records in `records` that are authenticated
+    /// by `zone`, and why the last rejected proof RRset failed validation.
+    async fn authenticated_proofs(
+        &self,
+        records: &[Record],
+        zone: &Name,
+        now: SystemTime,
+        response_ttls: bool,
+    ) -> Result<(Vec<Record>, Option<DnssecError>), crate::Error> {
+        let mut sets: HashMap<(Name, Type), Vec<Record>> = HashMap::new();
+        for record in records {
+            self.spend_work()?;
+            if record.class == Class::Internet
+                && record.name.is_subdomain_of(zone)
+                && matches!(record.r#type(), Type::NSEC | Type::NSEC3)
+            {
+                sets.entry((record.name.clone(), record.r#type()))
+                    .or_default()
+                    .push(record.clone());
+            }
+        }
+        let mut proofs = Vec::new();
+        let mut rejected = None;
+        for ((owner, rtype), set) in sets {
+            for record in records {
+                self.spend_work()?;
+                let Resource::RRSIG(signature) = &record.resource else {
+                    continue;
+                };
+                if record.name != owner
+                    || record.class != Class::Internet
+                    || signature.type_covered != rtype
+                    || signature.signer_name != *zone
+                    || signature.labels != super::canonical::rrsig_labels_for_name(&owner)
+                {
+                    continue;
+                }
+                match self.validate_rrset_chain(&owner, &set, signature, now).await {
+                    Ok(_) => {
+                        if response_ttls {
+                            self.remember_ttl(&set, record, now)?;
+                        }
+                        proofs.extend(set);
+                        break;
+                    }
+                    Err(crate::Error::Dnssec(error)) => rejected = Some(error),
+                    Err(error) => rejected = Some(DnssecError::ValidationFailed(error.to_string())),
+                }
+            }
+        }
+        self.spend_work()?;
+        Ok((proofs, rejected))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2209,1080 +3284,5 @@ mod tests {
         keys.push(record(&chain.child, Resource::RRSIG(signature)));
         chain.cache.insert_dnskeys(&chain.child, keys);
         assert!(chain.validate().await.is_ok());
-    }
-}
-
-impl<C: Clock> DnssecCache<C> {
-    /// Creates a DNSSEC cache using `clock` for expiry and deadline tracking.
-    ///
-    /// Clones of the cache share its entries and the same clock instance.
-    pub fn with_clock(clock: C) -> Self {
-        Self {
-            clock: Arc::new(clock),
-            dnskeys: Arc::default(),
-            ds_records: Arc::default(),
-        }
-    }
-
-    /// Caches DNSKEY records until the smallest record TTL expires.
-    ///
-    /// Invalid names and poisoned cache locks are logged and not cached.
-    pub fn insert_dnskeys(&self, zone: impl crate::names::IntoName, records: Vec<Record>) {
-        Self::insert(&self.dnskeys, &self.clock, zone, records);
-    }
-
-    /// Gets unexpired DNSKEY query records with their remaining TTLs.
-    ///
-    /// Invalid names and poisoned cache locks are logged and treated as misses.
-    #[must_use]
-    pub fn get_dnskeys(&self, zone: impl crate::names::IntoName) -> Option<Vec<Record>> {
-        Self::get(&self.dnskeys, &self.clock, zone)
-    }
-
-    /// Caches DS records until the smallest record TTL expires.
-    ///
-    /// Invalid names and poisoned cache locks are logged and not cached.
-    pub fn insert_ds(&self, zone: impl crate::names::IntoName, records: Vec<Record>) {
-        Self::insert(&self.ds_records, &self.clock, zone, records);
-    }
-
-    /// Gets unexpired DS query records with their remaining TTLs.
-    ///
-    /// Invalid names and poisoned cache locks are logged and treated as misses.
-    #[must_use]
-    pub fn get_ds(&self, zone: impl crate::names::IntoName) -> Option<Vec<Record>> {
-        Self::get(&self.ds_records, &self.clock, zone)
-    }
-
-    fn insert(
-        cache: &RecordCache<C::Instant>,
-        clock: &C,
-        zone: impl crate::names::IntoName,
-        records: Vec<Record>,
-    ) {
-        let name = match zone.into_name() {
-            Ok(name) => name,
-            Err(error) => {
-                log::warn!("cannot insert DNSSEC cache entry: {error}");
-                return;
-            }
-        };
-        let mut map = match cache.lock() {
-            Ok(map) => map,
-            Err(error) => {
-                log::warn!("cannot insert DNSSEC cache entry: {error}");
-                return;
-            }
-        };
-        let lifetime = records
-            .iter()
-            .map(|record| record.ttl)
-            .min()
-            .unwrap_or_default();
-        let Some(now) = clock.now() else {
-            log::warn!("cannot insert DNSSEC cache entry: monotonic clock unavailable");
-            return;
-        };
-        map.retain(|_, entry| {
-            clock
-                .checked_duration_since(now, entry.inserted)
-                .is_some_and(|elapsed| elapsed < entry.lifetime)
-        });
-        if lifetime.is_zero() {
-            map.remove(&name);
-            return;
-        }
-        if map.len() >= MAX_CACHE_ENTRIES && !map.contains_key(&name) {
-            let oldest = map
-                .iter()
-                .min_by_key(|(_, entry)| entry.inserted)
-                .map(|(name, _)| name.clone());
-            if let Some(oldest) = oldest {
-                map.remove(&oldest);
-            }
-        }
-        map.insert(
-            name,
-            CachedRecords {
-                records,
-                inserted: now,
-                lifetime,
-            },
-        );
-    }
-
-    fn cap_ttl(
-        cache: &RecordCache<C::Instant>,
-        clock: &C,
-        zone: &Name,
-        ttl: Duration,
-    ) -> Result<(), crate::Error> {
-        let mut entries = cache.lock().map_err(|error| {
-            DnssecError::ValidationFailed(format!("cannot cap authenticated cache TTL: {error}"))
-        })?;
-        if ttl.is_zero() {
-            entries.remove(zone);
-        } else if let Some(entry) = entries.get_mut(zone) {
-            let now = clock.now().ok_or_else(|| {
-                DnssecError::ValidationFailed("DNSSEC cache clock unavailable".into())
-            })?;
-            let elapsed = clock
-                .checked_duration_since(now, entry.inserted)
-                .ok_or_else(|| {
-                    DnssecError::ValidationFailed("DNSSEC cache clock moved backwards".into())
-                })?;
-            entry.lifetime = entry.lifetime.min(elapsed.saturating_add(ttl));
-            let cap = Duration::from_secs(elapsed.as_secs()).saturating_add(ttl);
-            for record in &mut entry.records {
-                record.ttl = record.ttl.min(cap);
-            }
-        }
-        Ok(())
-    }
-
-    fn get(
-        cache: &RecordCache<C::Instant>,
-        clock: &C,
-        zone: impl crate::names::IntoName,
-    ) -> Option<Vec<Record>> {
-        let name = match zone.into_name() {
-            Ok(name) => name,
-            Err(error) => {
-                log::warn!("cannot read DNSSEC cache entry: {error}");
-                return None;
-            }
-        };
-        let mut map = match cache.lock() {
-            Ok(map) => map,
-            Err(error) => {
-                log::warn!("cannot read DNSSEC cache entry: {error}");
-                return None;
-            }
-        };
-        let entry = map.get(&name)?;
-        let Some(now) = clock.now() else {
-            log::warn!("cannot read DNSSEC cache entry: monotonic clock unavailable");
-            map.remove(&name);
-            return None;
-        };
-        let Some(elapsed) = clock.checked_duration_since(now, entry.inserted) else {
-            map.remove(&name);
-            return None;
-        };
-        if elapsed >= entry.lifetime {
-            map.remove(&name);
-            return None;
-        }
-        let mut records = entry.records.clone();
-        for record in &mut records {
-            record.ttl = record
-                .ttl
-                .saturating_sub(Duration::from_secs(elapsed.as_secs()));
-        }
-        Some(records)
-    }
-}
-
-/// An iterative DNSSEC chain-of-trust validator.
-#[derive(Debug)]
-pub struct ChainValidator<'a, R: AsyncResolver<C::Instant> + ?Sized, C: Clock = SystemClock> {
-    resolver: &'a R,
-    trust_store: &'a TrustStore,
-    cache: &'a DnssecCache<C>,
-    deadline: C::Instant,
-    work: AtomicUsize,
-    ttl_limits: Option<Mutex<Vec<AuthenticatedTtl>>>,
-    rsa_key_sizes: RsaKeySizePolicy,
-}
-
-impl<'a, R: AsyncResolver<C::Instant> + ?Sized, C: Clock> ChainValidator<'a, R, C> {
-    /// Creates a chain validator with a shared deadline and 1,024-unit work budget.
-    pub fn new(
-        resolver: &'a R,
-        trust_store: &'a TrustStore,
-        cache: &'a DnssecCache<C>,
-        deadline: C::Instant,
-    ) -> Self {
-        Self {
-            resolver,
-            trust_store,
-            cache,
-            deadline,
-            work: AtomicUsize::new(0),
-            ttl_limits: None,
-            rsa_key_sizes: RsaKeySizePolicy::default(),
-        }
-    }
-
-    /// Accepts signatures from RSA keys allowed by `policy` instead of the
-    /// default [`RsaKeySizePolicy`].
-    #[must_use]
-    pub fn with_rsa_key_sizes(mut self, policy: RsaKeySizePolicy) -> Self {
-        self.rsa_key_sizes = policy;
-        self
-    }
-
-    /// Validates `response` like [`Self::validate_message_answers_mut`] and
-    /// records the outcome in its [`ResponseMeta`].
-    ///
-    /// Sets [`ResponseMeta::security_source`] to
-    /// [`SecuritySource::LocalValidation`]. On success, sets
-    /// [`ResponseMeta::security_status`] to the validated status. On failure,
-    /// sets it from [`DnssecError::security_status`] (or
-    /// [`SecurityStatus::Bogus`] for non-DNSSEC errors, such as a failed
-    /// DNSKEY fetch) and stores the reason in [`ResponseMeta::dnssec_error`].
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::validate_message_answers_mut`].
-    ///
-    /// [`ResponseMeta`]: crate::clients::ResponseMeta
-    /// [`ResponseMeta::security_source`]: crate::clients::ResponseMeta::security_source
-    /// [`ResponseMeta::security_status`]: crate::clients::ResponseMeta::security_status
-    /// [`ResponseMeta::dnssec_error`]: crate::clients::ResponseMeta::dnssec_error
-    /// [`SecuritySource::LocalValidation`]: crate::types::SecuritySource::LocalValidation
-    pub async fn validate_response_mut(
-        &mut self,
-        response: &mut crate::clients::Response,
-        now: SystemTime,
-    ) -> Result<(), crate::Error> {
-        let result = self
-            .validate_message_answers_mut(&mut response.message, now)
-            .await;
-        let meta = &mut response.meta;
-        meta.security_source = crate::types::SecuritySource::LocalValidation;
-        match result {
-            Ok(status) => {
-                meta.security_status = status;
-                meta.dnssec_error = None;
-                Ok(())
-            }
-            Err(error) => {
-                let dnssec_error = match &error {
-                    crate::Error::Dnssec(dnssec_error) => dnssec_error.clone(),
-                    other => DnssecError::ValidationFailed(other.to_string()),
-                };
-                meta.security_status = dnssec_error.security_status();
-                meta.dnssec_error = Some(dnssec_error);
-                Err(error)
-            }
-        }
-    }
-
-    /// Validates a response and caps authenticated RRset and accepted RRSIG TTLs.
-    ///
-    /// Uses the minimum received RRset TTL, received RRSIG TTL, Original TTL,
-    /// and remaining signature lifetime per RFC 4035 section 5.3.3. Clock skew
-    /// never extends cache lifetime. Unsigned or unvalidated records are unchanged.
-    /// Failed validation leaves the message unchanged.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same validation errors as [`Self::validate_message_answers`],
-    /// or an error if TTL bookkeeping fails.
-    pub async fn validate_message_answers_mut(
-        &mut self,
-        message: &mut Message,
-        now: SystemTime,
-    ) -> Result<SecurityStatus, crate::Error> {
-        self.ttl_limits = Some(Mutex::new(Vec::new()));
-        let result = self.validate_message_answers(message, now).await;
-        let limits = self
-            .ttl_limits
-            .take()
-            .ok_or_else(|| {
-                DnssecError::ValidationFailed("missing authenticated TTL bookkeeping".into())
-            })?
-            .into_inner()
-            .map_err(|error| {
-                DnssecError::ValidationFailed(format!(
-                    "cannot read authenticated TTL limits: {error}"
-                ))
-            })?;
-        let status = result?;
-        let mut ttls = Vec::new();
-        for record in message.answers.iter().chain(&message.authoritys) {
-            self.spend_work()?;
-            let mut ttl = record.ttl;
-            for limit in &limits {
-                self.spend_work()?;
-                if record.name == limit.owner
-                    && record.class == limit.class
-                    && (record.r#type() == limit.signature.type_covered
-                        || matches!(&record.resource, Resource::RRSIG(signature) if *signature == limit.signature))
-                {
-                    ttl = ttl.min(limit.ttl);
-                }
-            }
-            ttls.push(ttl);
-        }
-        self.spend_work()?;
-        for (record, ttl) in message
-            .answers
-            .iter_mut()
-            .chain(&mut message.authoritys)
-            .zip(ttls)
-        {
-            record.ttl = ttl;
-        }
-        Ok(status)
-    }
-
-    fn remember_ttl(
-        &self,
-        rrset: &[Record],
-        signature_record: &Record,
-        now: SystemTime,
-    ) -> Result<Duration, crate::Error> {
-        let Resource::RRSIG(signature) = &signature_record.resource else {
-            return Err(DnssecError::ValidationFailed(format!(
-                "expected an RRSIG record at '{}' for TTL bookkeeping",
-                signature_record.name
-            ))
-            .into());
-        };
-        let ttl = authenticated_ttl(rrset, signature, signature_record.ttl, now)?;
-        if let Some(limits) = &self.ttl_limits {
-            limits
-                .lock()
-                .map_err(|error| {
-                    DnssecError::ValidationFailed(format!(
-                        "cannot record authenticated TTL limit: {error}"
-                    ))
-                })?
-                .push(AuthenticatedTtl {
-                    owner: signature_record.name.clone(),
-                    class: signature_record.class,
-                    signature: signature.clone(),
-                    ttl,
-                });
-        }
-        Ok(ttl)
-    }
-
-    /// Validates answers and authenticated denial against the trust store.
-    ///
-    /// Does not modify the message. Use [`Self::validate_message_answers_mut`]
-    /// to also normalize authenticated response TTLs. Authenticated dependency
-    /// cache lifetimes are bounded by either entry point.
-    ///
-    /// Accepts one IN question in a complete NoError or NXDOMAIN response.
-    /// Follows CNAMEs and validates wildcard expansion proofs. Unsigned data is
-    /// insecure only after an authenticated unsigned-delegation proof.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for unsupported response shapes, missing or invalid
-    /// signatures/proofs, malformed aliases, unavailable trust paths, dependency
-    /// exchange failures, or exhausted deadlines/work limits. NSEC3 validation
-    /// accepts at most 128 proof records and 150 iterations.
-    pub async fn validate_message_answers(
-        &self,
-        message: &Message,
-        now: SystemTime,
-    ) -> Result<SecurityStatus, crate::Error> {
-        self.spend_work()?;
-        if message.tc
-            || message.qr != crate::QR::Response
-            || message.questions.len() != 1
-            || !matches!(
-                message.rcode,
-                crate::Rcode::NoError | crate::Rcode::NXDomain
-            )
-            || message.questions[0].class != Class::Internet
-        {
-            return Err(DnssecError::ValidationFailed(
-                "invalid response for local DNSSEC validation".into(),
-            )
-            .into());
-        }
-
-        // Partition answer records into RRsets and their covering RRSIGs keyed by (owner, type).
-        // Using Entry API allows a single pass partition without redundant lookups.
-        let mut rrsets: HashMap<(Name, Type), Vec<Record>> = HashMap::new();
-        let mut rrsigs: HashMap<(Name, Type), Vec<Record>> = HashMap::new();
-
-        for record in &message.answers {
-            self.spend_work()?;
-            if record.class != message.questions[0].class {
-                return Err(DnssecError::ValidationFailed(
-                    "answer class does not match query".into(),
-                )
-                .into());
-            }
-            let canonical_name = record.name.clone(); // TODO Change to a canonical key
-            match &record.resource {
-                Resource::RRSIG(rrsig) => {
-                    rrsigs
-                        .entry((canonical_name, rrsig.type_covered))
-                        .or_default()
-                        .push(record.clone());
-                }
-                _ => {
-                    rrsets
-                        .entry((canonical_name, record.r#type()))
-                        .or_default()
-                        .push(record.clone());
-                }
-            }
-        }
-
-        if rrsets.is_empty() {
-            let question = &message.questions[0];
-            return self
-                .validate_negative_or_insecure(message, &question.name, question.r#type, now)
-                .await;
-        }
-
-        let mut insecure = false;
-        for ((name, rtype), set) in &rrsets {
-            let Some(candidate_sigs) = rrsigs.get(&(name.clone(), *rtype)) else {
-                self.prove_insecure(name, now).await?;
-                insecure = true;
-                continue;
-            };
-
-            // Multi-Signature Support (RFC 4035 §5.3.1):
-            // An RRset may be signed by multiple keys (e.g. during an algorithm
-            // rollover, key rollover, or multi-signer setups). RFC 4035 §5.3.1
-            // specifies: "A validator MUST try each signature until it finds one
-            // that validates or exhausts all of them."
-            let mut last_err = None;
-            let mut verified = false;
-
-            for signature_record in candidate_sigs {
-                let Resource::RRSIG(rrsig) = &signature_record.resource else {
-                    continue;
-                };
-                // Validate the RRset and recursively verify its chain of trust up to an anchor.
-                // This may trigger additional queries to fetch DNSKEY and DS records for the zone and its parent.
-                match self.validate_rrset_chain(name, set, rrsig, now).await {
-                    Ok(_) => {
-                        if rrsig.labels < super::canonical::rrsig_labels_for_name(name) {
-                            let (proofs, _) = self
-                                .authenticated_proofs(
-                                    &message.authoritys,
-                                    &rrsig.signer_name,
-                                    now,
-                                    true,
-                                )
-                                .await?;
-                            if !super::denial::verify_wildcard_expansion(
-                                &proofs,
-                                name,
-                                rrsig.labels,
-                                &rrsig.signer_name,
-                            ) {
-                                last_err = Some(
-                                    DnssecError::ValidationFailed(
-                                        "missing authenticated wildcard expansion proof".into(),
-                                    )
-                                    .into(),
-                                );
-                                continue;
-                            }
-                        }
-                        self.remember_ttl(set, signature_record, now)?;
-                        verified = true;
-                        break;
-                    }
-                    Err(err) => {
-                        last_err = Some(err);
-                    }
-                }
-            }
-
-            if !verified {
-                if let Some(err) = last_err {
-                    if let crate::Error::Dnssec(ref dnssec_err) = err {
-                        if matches!(dnssec_err, DnssecError::InsecureResponse) {
-                            insecure = true;
-                            continue;
-                        }
-                    }
-                    return Err(err);
-                }
-            }
-        }
-
-        let question = &message.questions[0];
-        let mut target = question.name.clone();
-        let mut seen = Vec::new();
-        loop {
-            self.spend_work()?;
-            if seen.contains(&target) {
-                return Err(
-                    DnssecError::ValidationFailed("CNAME loop in DNSSEC answer".into()).into(),
-                );
-            }
-            seen.push(target.clone());
-            if rrsets.contains_key(&(target.clone(), question.r#type))
-                || question.r#type == Type::ANY && rrsets.keys().any(|(owner, _)| *owner == target)
-            {
-                if message.rcode != crate::Rcode::NoError {
-                    return Err(DnssecError::ValidationFailed(
-                        "NXDOMAIN contains queried answer".into(),
-                    )
-                    .into());
-                }
-                break;
-            }
-            let aliases: Vec<_> = message
-                .answers
-                .iter()
-                .filter_map(|record| match &record.resource {
-                    Resource::CNAME(name) if record.name == target => Some(name),
-                    _ => None,
-                })
-                .collect();
-            if let Some(alias) = aliases.first() {
-                if aliases.iter().any(|candidate| *candidate != *alias) {
-                    return Err(
-                        DnssecError::ValidationFailed("conflicting CNAME targets".into()).into(),
-                    );
-                }
-                target = (*alias).clone();
-                continue;
-            }
-            let status = self
-                .validate_negative_or_insecure(message, &target, question.r#type, now)
-                .await?;
-            insecure |= status == SecurityStatus::Insecure;
-            break;
-        }
-        self.spend_work()?;
-        Ok(if insecure {
-            SecurityStatus::Insecure
-        } else {
-            SecurityStatus::Secure
-        })
-    }
-
-    /// Validates an RRset and recursively verifies its chain of trust up to an anchor.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid owner names, an exhausted deadline, missing or
-    /// invalid signatures, mismatched delegation digests, or unavailable trust anchors.
-    pub async fn validate_rrset_chain(
-        &self,
-        owner_name: impl crate::names::IntoName,
-        rrset: &[Record],
-        rrsig: &RRSIG,
-        now: SystemTime,
-    ) -> Result<ValidationReport, crate::Error> {
-        let owner = owner_name.into_name()?;
-        let zone = &rrsig.signer_name;
-        self.spend_work()?;
-        if !owner.is_subdomain_of(zone)
-            || !self.signer_is_eligible(&owner, zone, rrsig.type_covered)
-        {
-            return Err(DnssecError::ValidationFailed(
-                "RRSIG signer is not an ancestor of the RRset owner".into(),
-            )
-            .into());
-        }
-
-        // Fetch or get zone DNSKEYs
-        let (dnskeys, dnskey_rrsigs) = self.get_zone_dnskeys(zone).await?;
-
-        let mut last_error = crate::Error::Dnssec(DnssecError::MissingSignature {
-            name: zone.clone(),
-            rtype: Type::DNSKEY,
-        });
-        let mut authenticated = false;
-        for signature_record in &dnskey_rrsigs {
-            let Resource::RRSIG(signature) = &signature_record.resource else {
-                continue;
-            };
-            if signature.type_covered != Type::DNSKEY
-                || signature.signer_name != *zone
-                || signature.labels != zone.count_labels()
-            {
-                continue;
-            }
-            for record in &dnskeys {
-                self.spend_work()?;
-                let Resource::DNSKEY(key) = &record.resource else {
-                    continue;
-                };
-                if key.algorithm != signature.algorithm || key.key_tag() != signature.key_tag {
-                    continue;
-                }
-                if let Err(error) = validate_rrset_with_policy(
-                    zone,
-                    &dnskeys,
-                    signature,
-                    key,
-                    now,
-                    &self.rsa_key_sizes,
-                ) {
-                    last_error = error.into();
-                    continue;
-                }
-                match self
-                    .verify_key_against_parent_or_anchor(zone, key, now)
-                    .await
-                {
-                    Ok(()) => {
-                        let ttl =
-                            authenticated_ttl(&dnskeys, signature, signature_record.ttl, now)?;
-                        DnssecCache::cap_ttl(
-                            &self.cache.dnskeys,
-                            self.cache.clock.as_ref(),
-                            zone,
-                            ttl,
-                        )?;
-                        authenticated = true;
-                        break;
-                    }
-                    Err(error) => last_error = error,
-                }
-            }
-            if authenticated {
-                break;
-            }
-        }
-        if !authenticated {
-            return Err(last_error);
-        }
-        let mut last_error = crate::Error::Dnssec(DnssecError::ValidationFailed(format!(
-            "no DNSKEY for '{zone}' matches the '{owner}' {} RRSIG (algorithm {}, key tag {})",
-            rrsig.type_covered, rrsig.algorithm, rrsig.key_tag
-        )));
-        for record in &dnskeys {
-            self.spend_work()?;
-            let Resource::DNSKEY(key) = &record.resource else {
-                continue;
-            };
-            if key.algorithm != rrsig.algorithm || key.key_tag() != rrsig.key_tag {
-                continue;
-            }
-            match validate_rrset_with_policy(&owner, rrset, rrsig, key, now, &self.rsa_key_sizes) {
-                Ok(report) => {
-                    self.spend_work()?;
-                    return Ok(report);
-                }
-                Err(error) => last_error = error.into(),
-            }
-        }
-        Err(last_error)
-    }
-
-    /// Verifies that a zone's KSK matches a trust anchor or the parent zone's DS record.
-    fn verify_key_against_parent_or_anchor<'b>(
-        &'b self,
-        zone: &'b Name,
-        ksk: &'b DNSKEY,
-        now: SystemTime,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), crate::Error>> + Send + 'b>> {
-        Box::pin(async move {
-            let anchors = self.trust_store.find_anchors(zone);
-            if !anchors.is_empty() {
-                // Check if KSK matches any trust anchor
-                for anchor in anchors {
-                    self.spend_work()?;
-                    let calculated = DS::from_dnskey(zone, ksk, anchor.digest_type)?;
-                    if anchor.matches_ds(&calculated) {
-                        return Ok(());
-                    }
-                }
-                return Err(crate::Error::Dnssec(DnssecError::ValidationFailed(
-                    format!(
-                        "KSK with key tag {} does not match any trust anchor for zone '{zone}'",
-                        ksk.key_tag()
-                    ),
-                )));
-            }
-
-            // Zone is not an anchor; walk to parent zone
-            if zone.is_root() {
-                return Err(crate::Error::Dnssec(DnssecError::NoTrustAnchor(
-                    zone.to_string(),
-                )));
-            }
-
-            let (ds_records, ds_rrsigs) = self.get_zone_ds(zone).await?;
-            if ds_records.is_empty() {
-                self.prove_insecure(zone, now).await?;
-                return Err(DnssecError::InsecureResponse.into());
-            }
-            let matching_ds = ds_records.iter().find(|r| {
-                if let Resource::DS(ds) = &r.resource {
-                    if ds.key_tag == ksk.key_tag() && ds.algorithm == ksk.algorithm {
-                        if let Ok(calc) = DS::from_dnskey(zone, ksk, ds.digest_type) {
-                            return calc.digest == ds.digest;
-                        }
-                    }
-                }
-                false
-            });
-
-            let Some(_) = matching_ds else {
-                return Err(crate::Error::Dnssec(DnssecError::ValidationFailed(
-                    format!(
-                        "no parent DS record matches KSK with key tag {} for zone '{zone}'",
-                        ksk.key_tag()
-                    ),
-                )));
-            };
-
-            // Validate DS RRset using parent zone
-            let mut last_error = crate::Error::Dnssec(DnssecError::MissingSignature {
-                name: zone.clone(),
-                rtype: Type::DS,
-            });
-            for signature_record in &ds_rrsigs {
-                let Resource::RRSIG(signature) = &signature_record.resource else {
-                    continue;
-                };
-                if signature.type_covered != Type::DS
-                    || signature.signer_name == *zone
-                    || !zone.is_subdomain_of(&signature.signer_name)
-                {
-                    continue;
-                }
-                match self
-                    .validate_rrset_chain(zone, &ds_records, signature, now)
-                    .await
-                {
-                    Ok(_) => {
-                        let ttl =
-                            authenticated_ttl(&ds_records, signature, signature_record.ttl, now)?;
-                        DnssecCache::cap_ttl(
-                            &self.cache.ds_records,
-                            self.cache.clock.as_ref(),
-                            zone,
-                            ttl,
-                        )?;
-                        return Ok(());
-                    }
-                    Err(error) => last_error = error,
-                }
-            }
-            Err(last_error)
-        })
-    }
-
-    /// Queries or fetches cached DNSKEY records for `zone`.
-    async fn get_zone_dnskeys(
-        &self,
-        zone: &Name,
-    ) -> Result<(Vec<Record>, Vec<Record>), crate::Error> {
-        self.get_zone_records(zone, Type::DNSKEY).await
-    }
-
-    /// Queries or fetches cached DS records for `zone`.
-    async fn get_zone_ds(&self, zone: &Name) -> Result<(Vec<Record>, Vec<Record>), crate::Error> {
-        self.get_zone_records(zone, Type::DS).await
-    }
-
-    async fn get_zone_records(
-        &self,
-        zone: &Name,
-        rtype: Type,
-    ) -> Result<(Vec<Record>, Vec<Record>), crate::Error> {
-        self.spend_work()?;
-        let cached = if rtype == Type::DNSKEY {
-            self.cache.get_dnskeys(zone)
-        } else {
-            self.cache.get_ds(zone)
-        };
-        let records = if let Some(records) = cached {
-            records
-        } else {
-            let mut query = Message {
-                cd: true,
-                ..Message::default()
-            };
-            query.try_add_question(zone, rtype, Class::Internet)?;
-            query.extension = Some(crate::Extension {
-                dnssec_ok: true,
-                ..Default::default()
-            });
-            let response = self
-                .resolver
-                .exchange_with_deadline(&query, self.deadline)
-                .await?;
-            if response.tc
-                || response.qr != crate::QR::Response
-                || response.questions != query.questions
-                || !matches!(
-                    response.rcode,
-                    crate::Rcode::NoError | crate::Rcode::NXDomain
-                )
-            {
-                return Err(DnssecError::ValidationFailed(format!(
-                    "invalid {rtype} dependency response for '{zone}'"
-                ))
-                .into());
-            }
-            let mut records = Vec::new();
-            for record in &response.answers {
-                self.spend_work()?;
-                if record.name == *zone
-                    && record.class == Class::Internet
-                    && (record.r#type() == rtype
-                        || matches!(&record.resource, Resource::RRSIG(sig) if sig.type_covered == rtype))
-                {
-                    records.push(record.clone());
-                }
-            }
-            if rtype == Type::DNSKEY {
-                self.cache.insert_dnskeys(zone, records.clone());
-            } else {
-                self.cache.insert_ds(zone, records.clone());
-            }
-            records
-        };
-        let mut rrset = Vec::new();
-        let mut signatures = Vec::new();
-        for record in records {
-            self.spend_work()?;
-            if record.name != *zone || record.class != Class::Internet {
-                continue;
-            }
-            match &record.resource {
-                Resource::RRSIG(sig) if sig.type_covered == rtype => signatures.push(record),
-                _ if record.r#type() == rtype => rrset.push(record),
-                _ => {}
-            }
-        }
-        Ok((rrset, signatures))
-    }
-
-    fn spend_work(&self) -> Result<(), crate::Error> {
-        let now = self.cache.clock.now().ok_or_else(|| {
-            DnssecError::ValidationFailed("DNSSEC validation clock unavailable".into())
-        })?;
-        if self.cache.clock.checked_duration_since(now, self.deadline).is_some()
-            || self.work.fetch_add(1, Ordering::Relaxed) >= MAX_VALIDATION_WORK
-        {
-            return Err(DnssecError::ValidationFailed(
-                "DNSSEC validation deadline or work limit exceeded".into(),
-            )
-            .into());
-        }
-        Ok(())
-    }
-
-    fn closest_anchor(&self, name: &Name) -> Option<Name> {
-        let mut candidate = Some(name.clone());
-        while let Some(zone) = candidate {
-            if !self.trust_store.find_anchors(&zone).is_empty() {
-                return Some(zone);
-            }
-            candidate = zone.parent();
-        }
-        None
-    }
-
-    fn signer_is_eligible(&self, owner: &Name, signer: &Name, rtype: Type) -> bool {
-        let scope = if rtype == Type::DS {
-            owner.parent().unwrap_or_else(Name::root)
-        } else {
-            owner.clone()
-        };
-        self.closest_anchor(&scope)
-            .is_none_or(|anchor| signer.is_subdomain_of(&anchor))
-    }
-
-    async fn prove_insecure(&self, name: &Name, now: SystemTime) -> Result<(), crate::Error> {
-        let anchor = self.closest_anchor(name);
-        let mut candidate = Some(name.clone());
-        let mut signed_zone = None;
-        let mut rejected_proof = None;
-        while let Some(zone) = candidate {
-            self.spend_work()?;
-            if !self.trust_store.find_anchors(&zone).is_empty() || zone.is_root() {
-                signed_zone = Some(zone);
-                break;
-            }
-            let mut query = Message {
-                cd: true,
-                ..Message::default()
-            };
-            query.try_add_question(&zone, Type::DS, Class::Internet)?;
-            query.extension = Some(crate::Extension {
-                dnssec_ok: true,
-                ..Default::default()
-            });
-            let response = self
-                .resolver
-                .exchange_with_deadline(&query, self.deadline)
-                .await?;
-            if response.qr != crate::QR::Response
-                || response.tc
-                || response.questions != query.questions
-                || !matches!(
-                    response.rcode,
-                    crate::Rcode::NoError | crate::Rcode::NXDomain
-                )
-            {
-                return Err(DnssecError::ValidationFailed(
-                    "invalid unsigned-delegation response".into(),
-                )
-                .into());
-            }
-            if response
-                .answers
-                .iter()
-                .any(|record| record.name == zone && record.r#type() == Type::DS)
-            {
-                return Err(DnssecError::MissingInsecureProof {
-                    name: name.clone(),
-                    signed_zone: Some(zone),
-                    rejected_proof: rejected_proof.map(Box::new),
-                }
-                .into());
-            }
-            let mut signers = Vec::new();
-            for record in &response.authoritys {
-                self.spend_work()?;
-                if let Resource::RRSIG(signature) = &record.resource {
-                    if signature.signer_name != zone
-                        && zone.is_subdomain_of(&signature.signer_name)
-                        && anchor
-                            .as_ref()
-                            .is_none_or(|anchor| signature.signer_name.is_subdomain_of(anchor))
-                        && !signers.contains(&signature.signer_name)
-                    {
-                        signers.push(signature.signer_name.clone());
-                    }
-                }
-            }
-            for signer in signers {
-                let (proofs, rejected) = self
-                    .authenticated_proofs(&response.authoritys, &signer, now, false)
-                    .await?;
-                if super::denial::verify_unsigned_delegation(&proofs, &zone, &signer) {
-                    self.spend_work()?;
-                    return Ok(());
-                }
-                rejected_proof = rejected.or(rejected_proof);
-            }
-            candidate = zone.parent();
-        }
-        Err(DnssecError::MissingInsecureProof {
-            name: name.clone(),
-            signed_zone,
-            rejected_proof: rejected_proof.map(Box::new),
-        }
-        .into())
-    }
-
-    /// Returns whether `message` holds an authenticated NSEC or NSEC3 denial
-    /// for `name` and `rtype`.
-    async fn validate_negative(
-        &self,
-        message: &Message,
-        name: &Name,
-        rtype: Type,
-        now: SystemTime,
-    ) -> Result<bool, crate::Error> {
-        let mut zones = Vec::new();
-        for record in &message.authoritys {
-            self.spend_work()?;
-            if let Resource::RRSIG(signature) = &record.resource {
-                if matches!(signature.type_covered, Type::NSEC | Type::NSEC3)
-                    && name.is_subdomain_of(&signature.signer_name)
-                    && self.signer_is_eligible(name, &signature.signer_name, rtype)
-                    && !zones.contains(&signature.signer_name)
-                {
-                    zones.push(signature.signer_name.clone());
-                }
-            }
-        }
-        for zone in zones {
-            let (proofs, _) = self
-                .authenticated_proofs(&message.authoritys, &zone, now, true)
-                .await?;
-            if super::denial::verify_nsec_response(
-                &proofs,
-                name,
-                rtype,
-                &zone,
-                message.rcode == crate::Rcode::NXDomain,
-            ) || super::denial::verify_nsec3_response(
-                &proofs,
-                name,
-                rtype,
-                &zone,
-                message.rcode == crate::Rcode::NXDomain,
-                false,
-            ) {
-                self.spend_work()?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
-    async fn validate_negative_or_insecure(
-        &self,
-        message: &Message,
-        name: &Name,
-        rtype: Type,
-        now: SystemTime,
-    ) -> Result<SecurityStatus, crate::Error> {
-        if self.validate_negative(message, name, rtype, now).await? {
-            return Ok(SecurityStatus::Secure);
-        }
-        self.prove_insecure(name, now).await?;
-        Ok(SecurityStatus::Insecure)
-    }
-
-    /// Returns the NSEC and NSEC3 records in `records` that are authenticated
-    /// by `zone`, and why the last rejected proof RRset failed validation.
-    async fn authenticated_proofs(
-        &self,
-        records: &[Record],
-        zone: &Name,
-        now: SystemTime,
-        response_ttls: bool,
-    ) -> Result<(Vec<Record>, Option<DnssecError>), crate::Error> {
-        let mut sets: HashMap<(Name, Type), Vec<Record>> = HashMap::new();
-        for record in records {
-            self.spend_work()?;
-            if record.class == Class::Internet
-                && record.name.is_subdomain_of(zone)
-                && matches!(record.r#type(), Type::NSEC | Type::NSEC3)
-            {
-                sets.entry((record.name.clone(), record.r#type()))
-                    .or_default()
-                    .push(record.clone());
-            }
-        }
-        let mut proofs = Vec::new();
-        let mut rejected = None;
-        for ((owner, rtype), set) in sets {
-            for record in records {
-                self.spend_work()?;
-                let Resource::RRSIG(signature) = &record.resource else {
-                    continue;
-                };
-                if record.name != owner
-                    || record.class != Class::Internet
-                    || signature.type_covered != rtype
-                    || signature.signer_name != *zone
-                    || signature.labels != super::canonical::rrsig_labels_for_name(&owner)
-                {
-                    continue;
-                }
-                match self.validate_rrset_chain(&owner, &set, signature, now).await {
-                    Ok(_) => {
-                        if response_ttls {
-                            self.remember_ttl(&set, record, now)?;
-                        }
-                        proofs.extend(set);
-                        break;
-                    }
-                    Err(crate::Error::Dnssec(error)) => rejected = Some(error),
-                    Err(error) => rejected = Some(DnssecError::ValidationFailed(error.to_string())),
-                }
-            }
-        }
-        self.spend_work()?;
-        Ok((proofs, rejected))
     }
 }
