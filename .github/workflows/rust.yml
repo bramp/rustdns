@@ -34,7 +34,7 @@ jobs:
 
       - name: Install cargo-readme
         if: ${{ !cancelled() }}
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-readme
 
@@ -57,7 +57,7 @@ jobs:
 
       - name: Install cargo-semver-checks
         if: ${{ !cancelled() }}
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-semver-checks
 
@@ -154,7 +154,7 @@ jobs:
 
       - name: Install cargo-llvm-cov
         if: matrix.rust == 'stable' && github.actor != 'dependabot[bot]'
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: cargo-llvm-cov
 
@@ -164,7 +164,7 @@ jobs:
 
       - name: Upload coverage to Codecov
         if: matrix.rust == 'stable' && github.actor != 'dependabot[bot]'
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7
         with:
           files: lcov.info
           fail_ci_if_error: false
@@ -190,7 +190,7 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install wasm-bindgen test runner
-        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2
         with:
           tool: wasm-bindgen@${{ steps.wasm-bindgen.outputs.version }}
 
